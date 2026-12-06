@@ -292,7 +292,7 @@ pub(crate) fn provider_roots(provider_id: &str) -> Result<Vec<PathBuf>, String> 
         "claude" => claude_roots::paths(&claude_roots::resolve()),
         "opencode" => vec![opencode::get_opencode_data_dir()],
         "openclaw" => vec![crate::openclaw_config::get_openclaw_dir().join("agents")],
-        "gemini" => vec![crate::gemini_config::get_gemini_dir().join("tmp")],
+        "gemini" => gemini::session_roots(),
         "grokbuild" => grokbuild::session_roots(),
         "hermes" => vec![crate::hermes_config::get_hermes_dir().join("sessions")],
         "pi" => pi::session_roots(),

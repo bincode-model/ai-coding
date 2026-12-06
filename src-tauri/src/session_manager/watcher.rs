@@ -62,7 +62,11 @@ struct DirectoryIdentity {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(not(any(unix, windows)))]
     created: Option<std::time::SystemTime>,
 }
 
@@ -79,7 +83,30 @@ fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
             inode: metadata.ino(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_READ_ATTRIBUTES,
+        };
+
+        let directory = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // Keep the owned directory handle alive until the call returns.
+        if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        Some(DirectoryIdentity {
+            volume: info.dwVolumeSerialNumber,
+            file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Some(DirectoryIdentity {
             created: metadata.created().ok(),
@@ -105,13 +132,23 @@ fn watcher_slot() -> &'static Mutex<Option<RecommendedWatcher>> {
     WATCHER.get_or_init(|| Mutex::new(None))
 }
 
-/// 需要监听的根目录：Claude Code 的 projects 与 Codex 的 sessions / archived_sessions。
+/// 需要监听的根目录：Claude Code 的 projects、Codex 的 sessions / archived_sessions 以及 Antigravity (AGY) 的 brain。
 fn desired_roots() -> Vec<(String, PathBuf)> {
-    desired_roots_for_home(
+    let mut list = desired_roots_for_home(
         &crate::config::get_home_dir(),
         &crate::config::get_claude_config_dir(),
         &super::providers::codex::session_roots(),
-    )
+    );
+    let gemini_dir = crate::gemini_config::get_gemini_dir();
+    list.push((
+        "gemini".to_string(),
+        gemini_dir.join("antigravity-cli").join("brain"),
+    ));
+    list.push((
+        "gemini".to_string(),
+        gemini_dir.join("antigravity").join("brain"),
+    ));
+    list
 }
 
 pub(crate) fn desired_roots_for_home(
@@ -140,6 +177,11 @@ pub(crate) fn classify_event_path(path: &Path, roots: &[WatchRoot]) -> Option<St
     roots
         .iter()
         .find(|root| {
+            if root.provider_id == "gemini"
+                && !super::providers::gemini::is_antigravity_transcript_path(path)
+            {
+                return false;
+            }
             root.canonical
                 .clone()
                 .or_else(|| super::claude_roots::canonicalize_with_missing(&root.path))
@@ -439,5 +481,26 @@ mod tests {
         let other = tempdir().unwrap();
         let roots = roots_for(claude.path(), codex.path());
         assert!(classify_event_path(&other.path().join("x.jsonl"), &roots).is_none());
+    }
+
+    #[test]
+    fn classifies_only_antigravity_transcript_for_gemini_root() {
+        let brain = tempdir().unwrap();
+        let roots = vec![WatchRoot {
+            provider_id: "gemini".into(),
+            path: brain.path().to_path_buf(),
+            canonical: brain.path().canonicalize().ok(),
+        }];
+        let transcript = brain
+            .path()
+            .join("11111111-1111-4111-8111-111111111111/.system_generated/logs/transcript.jsonl");
+        let full_transcript = brain
+            .path()
+            .join("11111111-1111-4111-8111-111111111111/.system_generated/logs/transcript_full.jsonl");
+        assert_eq!(
+            classify_event_path(&transcript, &roots).as_deref(),
+            Some("gemini")
+        );
+        assert!(classify_event_path(&full_transcript, &roots).is_none());
     }
 }

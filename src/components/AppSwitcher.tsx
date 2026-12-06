@@ -70,7 +70,7 @@ export function AppSwitcher({
     claude: "Claude Code",
     "claude-desktop": "Claude Desktop",
     codex: "Codex",
-    gemini: "Gemini",
+    gemini: "AGY 反重力",
     grokbuild: "Grok Build",
     opencode: "OpenCode",
     bincode: "bincode",
