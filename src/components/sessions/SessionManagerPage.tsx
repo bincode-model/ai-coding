@@ -10,7 +10,9 @@ import { useSessionSearch } from "@/hooks/useSessionSearch";
 import { useSessionContentSearch } from "@/hooks/useSessionContentSearch";
 import { useSessionLiveSync } from "@/hooks/useSessionLiveSync";
 import {
+  SESSION_FOLDER_NAME_MAX_LENGTH,
   SESSION_NAME_MAX_LENGTH,
+  type SessionFolder,
   useSessionOrganizer,
 } from "@/hooks/useSessionOrganizer";
 import { useTranslation } from "react-i18next";
@@ -20,8 +22,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Archive,
+  Check,
   Copy,
   Download,
+  Folder,
+  FolderInput,
+  FolderPlus,
   Pin,
   Pencil,
   RefreshCw,
@@ -244,8 +250,20 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     toggleArchive,
     names,
     rename,
+    folders,
+    folderAssignments,
+    collapsedFolderIds,
+    createFolder,
+    renameFolder,
+    deleteFolder,
+    assignSessionsToFolder,
+    toggleFolderCollapsed,
     removeSessions,
   } = useSessionOrganizer();
+  const folderById = useMemo(
+    () => new Map(folders.map((folder) => [folder.id, folder])),
+    [folders],
+  );
   const sessions = useMemo(
     () =>
       (data ?? []).map((session) => {
@@ -265,6 +283,16 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const [renameTarget, setRenameTarget] = useState<SessionMeta | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [folderDialog, setFolderDialog] = useState<
+    { mode: "create" } | { mode: "rename"; folder: SessionFolder } | null
+  >(null);
+  const [folderNameValue, setFolderNameValue] = useState("");
+  const [assignFolderKeys, setAssignFolderKeys] = useState<string[] | null>(
+    null,
+  );
+  const [inlineNewFolderName, setInlineNewFolderName] = useState("");
+  const [deleteFolderTarget, setDeleteFolderTarget] =
+    useState<SessionFolder | null>(null);
   const [contentRefreshVersion, setContentRefreshVersion] = useState(0);
   const [activeMessageIndex, setActiveMessageIndex] = useState<number | null>(
     null,
@@ -431,6 +459,73 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     [visibleSessions, listTab, pinnedKeys, recentDays],
   );
 
+  const showPinnedSection = useMemo(
+    () =>
+      listTab === "sessions" &&
+      recentDays === "all" &&
+      (visiblePinnedCount > 0 ||
+        (folders.length > 0 && !deferredSearch.trim())),
+    [listTab, recentDays, visiblePinnedCount, folders.length, deferredSearch],
+  );
+
+  const pinnedVisibleSessions = useMemo(
+    () =>
+      showPinnedSection ? visibleSessions.slice(0, visiblePinnedCount) : [],
+    [showPinnedSection, visibleSessions, visiblePinnedCount],
+  );
+
+  const flatVirtualSessions = useMemo(
+    () =>
+      showPinnedSection
+        ? visibleSessions.slice(visiblePinnedCount)
+        : visibleSessions,
+    [showPinnedSection, visibleSessions, visiblePinnedCount],
+  );
+
+  const assignedFolderIdsGlobally = useMemo(
+    () => new Set(Object.values(folderAssignments)),
+    [folderAssignments],
+  );
+
+  const visibleFolderGroups = useMemo(() => {
+    if (!showPinnedSection || folders.length === 0) return [];
+    const byFolder = new Map<string, SessionMeta[]>();
+    for (const session of pinnedVisibleSessions) {
+      const folderId = folderAssignments[getSessionKey(session)];
+      if (!folderId || !folderById.has(folderId)) continue;
+      const list = byFolder.get(folderId) ?? [];
+      list.push(session);
+      byFolder.set(folderId, list);
+    }
+    const isSearching = Boolean(deferredSearch.trim());
+    return folders
+      .map((folder) => ({
+        folder,
+        sessions: byFolder.get(folder.id) ?? [],
+      }))
+      .filter(
+        ({ folder, sessions: items }) =>
+          items.length > 0 ||
+          (!isSearching && !assignedFolderIdsGlobally.has(folder.id)),
+      );
+  }, [
+    showPinnedSection,
+    folders,
+    pinnedVisibleSessions,
+    folderAssignments,
+    folderById,
+    deferredSearch,
+    assignedFolderIdsGlobally,
+  ]);
+
+  const ungroupedPinnedSessions = useMemo(() => {
+    if (!showPinnedSection) return [];
+    return pinnedVisibleSessions.filter((session) => {
+      const folderId = folderAssignments[getSessionKey(session)];
+      return !folderId || !folderById.has(folderId);
+    });
+  }, [showPinnedSection, pinnedVisibleSessions, folderAssignments, folderById]);
+
   const archivedCount = useMemo(
     () =>
       recentSessions.filter((session) =>
@@ -596,11 +691,12 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   }, [selectedKey]);
 
   // 小列表无需虚拟化；大列表仅挂载视口附近的行，名称/摘要换行后动态测高。
-  const virtualizeList = listViewMode === "flat" && visibleSessions.length > 50;
+  const virtualizeList =
+    listViewMode === "flat" && flatVirtualSessions.length > 50;
   const listVirtualizer = useVirtualizer({
-    count: virtualizeList ? visibleSessions.length : 0,
+    count: virtualizeList ? flatVirtualSessions.length : 0,
     getScrollElement: () => listScrollRef.current,
-    getItemKey: (index) => getSessionKey(visibleSessions[index]),
+    getItemKey: (index) => getSessionKey(flatVirtualSessions[index]),
     estimateSize: () => 86,
     overscan: 6,
     gap: 4,
@@ -966,6 +1062,132 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     setRenameTarget(session);
     setRenameValue(names[getSessionKey(session)] ?? "");
   };
+  const openCreateFolderDialog = () => {
+    setFolderDialog({ mode: "create" });
+    setFolderNameValue("");
+  };
+  const openRenameFolderDialog = (folder: SessionFolder) => {
+    setFolderDialog({ mode: "rename", folder });
+    setFolderNameValue(folder.name);
+  };
+  const openAssignFolderDialog = (keys: string[]) => {
+    if (keys.length === 0) return;
+    setAssignFolderKeys(keys);
+    setInlineNewFolderName("");
+  };
+  const folderNameTooLong =
+    folderNameValue.trim().length > SESSION_FOLDER_NAME_MAX_LENGTH;
+  const inlineNewFolderTooLong =
+    inlineNewFolderName.trim().length > SESSION_FOLDER_NAME_MAX_LENGTH;
+  const currentAssignedFolderId = useMemo(() => {
+    if (!assignFolderKeys || assignFolderKeys.length === 0) return null;
+    const first = folderAssignments[assignFolderKeys[0]] ?? null;
+    return assignFolderKeys.every(
+      (key) => (folderAssignments[key] ?? null) === first,
+    )
+      ? first
+      : null;
+  }, [assignFolderKeys, folderAssignments]);
+  const anyAssignTargetInFolder = useMemo(
+    () =>
+      Boolean(
+        assignFolderKeys?.some((key) => Boolean(folderAssignments[key])),
+      ),
+    [assignFolderKeys, folderAssignments],
+  );
+  const handleSubmitFolderDialog = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!folderDialog) return;
+    const trimmed = folderNameValue.trim();
+    if (!trimmed || folderNameTooLong) return;
+    if (folderDialog.mode === "create") {
+      const created = createFolder(trimmed);
+      if (created) {
+        toast.success(
+          t("sessionManager.folderCreated", {
+            defaultValue: "已新建文件夹“{{name}}”",
+            name: created.name,
+          }),
+        );
+        setFolderDialog(null);
+      }
+    } else if (renameFolder(folderDialog.folder.id, trimmed)) {
+      toast.success(
+        t("sessionManager.folderRenamed", {
+          defaultValue: "文件夹已重命名为“{{name}}”",
+          name: trimmed,
+        }),
+      );
+      setFolderDialog(null);
+    }
+  };
+  const handleAssignToFolder = (folderId: string | null) => {
+    if (!assignFolderKeys || assignFolderKeys.length === 0) return;
+    const count = assignFolderKeys.length;
+    assignSessionsToFolder(assignFolderKeys, folderId);
+    if (folderId === null) {
+      toast.success(
+        t("sessionManager.removedFromFolder", {
+          defaultValue:
+            count > 1 ? "已将 {{count}} 个会话移出文件夹" : "已移出文件夹",
+          count,
+        }),
+      );
+    } else {
+      const folderName = folderById.get(folderId)?.name ?? "";
+      toast.success(
+        t("sessionManager.movedToFolder", {
+          defaultValue:
+            count > 1
+              ? "已将 {{count}} 个会话移入“{{name}}”"
+              : "已移入“{{name}}”",
+          count,
+          name: folderName,
+        }),
+      );
+    }
+    setAssignFolderKeys(null);
+    if (selectionMode) {
+      exitSelectionMode();
+    }
+  };
+  const handleCreateAndAssignFolder = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!assignFolderKeys || assignFolderKeys.length === 0) return;
+    const trimmed = inlineNewFolderName.trim();
+    if (!trimmed || inlineNewFolderTooLong) return;
+    const created = createFolder(trimmed);
+    if (!created) return;
+    const count = assignFolderKeys.length;
+    assignSessionsToFolder(assignFolderKeys, created.id);
+    toast.success(
+      t("sessionManager.movedToFolder", {
+        defaultValue:
+          count > 1
+            ? "已将 {{count}} 个会话移入“{{name}}”"
+            : "已移入“{{name}}”",
+        count,
+        name: created.name,
+      }),
+    );
+    setAssignFolderKeys(null);
+    setInlineNewFolderName("");
+    if (selectionMode) {
+      exitSelectionMode();
+    }
+  };
+  const handleConfirmDeleteFolder = () => {
+    if (!deleteFolderTarget) return;
+    const name = deleteFolderTarget.name;
+    deleteFolder(deleteFolderTarget.id);
+    setDeleteFolderTarget(null);
+    toast.success(
+      t("sessionManager.folderDeleted", {
+        defaultValue: "已解散文件夹“{{name}}”，会话已保留在已置顶中",
+        name,
+      }),
+    );
+  };
   const renameTooLong = renameValue.trim().length > SESSION_NAME_MAX_LENGTH;
   const originalRenameSession = renameTarget
     ? (data?.find(
@@ -1111,6 +1333,10 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const renderSessionItem = (session: SessionMeta) => {
     const sessionKey = getSessionKey(session);
     const isSelected = selectedKey !== null && sessionKey === selectedKey;
+    const assignedFolderId = folderAssignments[sessionKey];
+    const assignedFolderName = assignedFolderId
+      ? folderById.get(assignedFolderId)?.name
+      : undefined;
 
     return (
       <SessionItem
@@ -1124,11 +1350,13 @@ export function SessionManagerPage({ appId }: { appId: string }) {
         isCheckDisabled={!session.sourcePath}
         isPinned={pinnedKeys.has(sessionKey)}
         isArchived={archivedKeys.has(sessionKey)}
+        folderName={assignedFolderName}
         onSelect={setSelectedKey}
         onToggleChecked={(checked) => toggleSessionChecked(session, checked)}
         onTogglePin={() => handleTogglePin(session)}
         onToggleArchive={() => handleToggleArchive(session)}
         onRename={() => openRename(session)}
+        onAssignFolder={() => openAssignFolderDialog([sessionKey])}
       />
     );
   };
@@ -1765,27 +1993,47 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                               })}
                             </Button>
                           </div>
-                          <Button
-                            variant="destructive"
-                            size="sm"
-                            className="h-7 gap-1.5 px-2.5 whitespace-nowrap justify-self-start min-[520px]:justify-self-end"
-                            onClick={openBatchDeleteDialog}
-                            disabled={
-                              isDeleting ||
-                              selectedDeletableSessions.length === 0
-                            }
-                          >
-                            <Trash2 className="size-3.5" />
-                            <span className="text-xs">
-                              {isBatchDeleting
-                                ? t("sessionManager.batchDeleting", {
-                                    defaultValue: "删除中...",
-                                  })
-                                : t("sessionManager.deleteSelected", {
-                                    defaultValue: "批量删除",
-                                  })}
-                            </span>
-                          </Button>
+                          <div className="flex flex-wrap items-center gap-1.5 justify-self-start min-[520px]:justify-self-end">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 gap-1.5 px-2.5 whitespace-nowrap"
+                              onClick={() =>
+                                openAssignFolderDialog(
+                                  Array.from(selectedSessionKeys),
+                                )
+                              }
+                              disabled={selectedSessionKeys.size === 0}
+                            >
+                              <FolderInput className="size-3.5" />
+                              <span className="text-xs">
+                                {t("sessionManager.moveToFolder", {
+                                  defaultValue: "移入文件夹",
+                                })}
+                              </span>
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="sm"
+                              className="h-7 gap-1.5 px-2.5 whitespace-nowrap"
+                              onClick={openBatchDeleteDialog}
+                              disabled={
+                                isDeleting ||
+                                selectedDeletableSessions.length === 0
+                              }
+                            >
+                              <Trash2 className="size-3.5" />
+                              <span className="text-xs">
+                                {isBatchDeleting
+                                  ? t("sessionManager.batchDeleting", {
+                                      defaultValue: "删除中...",
+                                    })
+                                  : t("sessionManager.deleteSelected", {
+                                      defaultValue: "批量删除",
+                                    })}
+                              </span>
+                            </Button>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1985,64 +2233,240 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                         })}
                       </div>
                     ) : (
-                      <div
-                        className={virtualizeList ? "relative" : "space-y-1"}
-                        style={
-                          virtualizeList
-                            ? { height: listVirtualizer.getTotalSize() }
-                            : undefined
-                        }
-                      >
-                        {(virtualizeList
-                          ? listVirtualizer.getVirtualItems()
-                          : visibleSessions.map((_, index) => ({
-                              index,
-                              key: getSessionKey(visibleSessions[index]),
-                              start: 0,
-                            }))
-                        ).map((row) => {
-                          const { index } = row;
-                          const session = visibleSessions[index];
-                          const sessionKey = getSessionKey(session);
-
-                          return (
-                            <div
-                              key={sessionKey}
-                              data-index={index}
-                              ref={
-                                virtualizeList
-                                  ? listVirtualizer.measureElement
-                                  : undefined
-                              }
-                              style={
-                                virtualizeList
-                                  ? {
-                                      position: "absolute",
-                                      top: 0,
-                                      left: 0,
-                                      width: "100%",
-                                      transform: `translateY(${row.start}px)`,
-                                    }
-                                  : undefined
-                              }
-                            >
-                              {visiblePinnedCount > 0 && index === 0 && (
-                                <div className="flex items-center gap-1 px-2 pb-1 text-[11px] text-muted-foreground">
-                                  <Pin className="size-3" />
-                                  {t("sessionManager.pinnedSection", {
-                                    defaultValue: "已置顶",
-                                  })}
-                                </div>
+                      <div>
+                        {showPinnedSection && (
+                          <div className="mb-2 space-y-1">
+                            <div className="flex items-center justify-between gap-2 px-2 pb-1">
+                              <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                                <Pin className="size-3" />
+                                {t("sessionManager.pinnedSection", {
+                                  defaultValue: "已置顶",
+                                })}
+                              </div>
+                              {!selectionMode && (
+                                <button
+                                  type="button"
+                                  onClick={openCreateFolderDialog}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+                                  aria-label={t(
+                                    "sessionManager.createFolder",
+                                    {
+                                      defaultValue: "新建文件夹",
+                                    },
+                                  )}
+                                >
+                                  <FolderPlus className="size-3" />
+                                  <span>
+                                    {t("sessionManager.createFolder", {
+                                      defaultValue: "新建文件夹",
+                                    })}
+                                  </span>
+                                </button>
                               )}
-                              {visiblePinnedCount > 0 &&
-                                visiblePinnedCount < visibleSessions.length &&
-                                index === visiblePinnedCount && (
-                                  <div className="mt-2 mb-1 border-t border-border/60" />
-                                )}
-                              {renderSessionItem(session)}
                             </div>
-                          );
-                        })}
+
+                            {visibleFolderGroups.map(
+                              ({ folder, sessions: folderSessions }) => {
+                                const isExpanded =
+                                  Boolean(deferredSearch.trim()) ||
+                                  !collapsedFolderIds.has(folder.id);
+                                const folderSelectionState =
+                                  getGroupSelectionState(folderSessions);
+
+                                return (
+                                  <div key={folder.id} className="space-y-1">
+                                    <div className="group/folder relative flex items-center gap-1.5 rounded-lg border border-border/50 bg-muted/30 px-2.5 py-2 hover:bg-muted/60 transition-colors">
+                                      {selectionMode && (
+                                        <Checkbox
+                                          checked={folderSelectionState.checked}
+                                          disabled={
+                                            folderSelectionState.selectableCount ===
+                                            0
+                                          }
+                                          aria-label={t(
+                                            "sessionManager.selectFolderForBatch",
+                                            {
+                                              defaultValue:
+                                                "选择文件夹“{{name}}”内会话",
+                                              name: folder.name,
+                                            },
+                                          )}
+                                          onClick={(event) =>
+                                            event.stopPropagation()
+                                          }
+                                          onCheckedChange={() =>
+                                            toggleSessionGroupChecked(
+                                              folderSessions,
+                                              !folderSelectionState.isSelected,
+                                            )
+                                          }
+                                        />
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          toggleFolderCollapsed(folder.id)
+                                        }
+                                        aria-expanded={isExpanded}
+                                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                      >
+                                        {isExpanded ? (
+                                          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                                        ) : (
+                                          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                                        )}
+                                        {isExpanded ? (
+                                          <FolderOpen className="size-4 shrink-0 text-amber-500" />
+                                        ) : (
+                                          <Folder className="size-4 shrink-0 text-amber-500" />
+                                        )}
+                                        <span className="truncate text-sm font-medium flex-1">
+                                          {folder.name}
+                                        </span>
+                                        <Badge
+                                          variant="secondary"
+                                          className="h-5 shrink-0 px-1.5 text-[11px]"
+                                        >
+                                          {folderSessions.length}
+                                        </Badge>
+                                      </button>
+                                      {!selectionMode && (
+                                        <div className="flex items-center gap-0.5 opacity-0 group-hover/folder:opacity-100 group-focus-within/folder:opacity-100 transition-opacity">
+                                          <Tooltip>
+                                            <TooltipTrigger asChild>
+                                              <button
+                                                type="button"
+                                                className="flex size-6 items-center justify-center rounded hover:bg-background text-muted-foreground hover:text-foreground transition-colors"
+                                                aria-label={t(
+                                                  "sessionManager.renameFolder",
+                                                  {
+                                                    defaultValue: "重命名文件夹",
+                                                  },
+                                                )}
+                                                onClick={(event) => {
+                                                  event.stopPropagation();
+                                                  openRenameFolderDialog(folder);
+                                                }}
+                                              >
+                                                <Pencil className="size-3.5" />
+                                              </button>
+                                            </TooltipTrigger>
+                                            <TooltipContent>
+                                              {t(
+                                                "sessionManager.renameFolder",
+                                                {
+                                                  defaultValue: "重命名文件夹",
+                                                },
+                                              )}
+                                            </TooltipContent>
+                                          </Tooltip>
+                                          <Tooltip>
+                                            <TooltipTrigger asChild>
+                                              <button
+                                                type="button"
+                                                className="flex size-6 items-center justify-center rounded hover:bg-background text-muted-foreground hover:text-destructive transition-colors"
+                                                aria-label={t(
+                                                  "sessionManager.deleteFolder",
+                                                  {
+                                                    defaultValue: "解散文件夹",
+                                                  },
+                                                )}
+                                                onClick={(event) => {
+                                                  event.stopPropagation();
+                                                  setDeleteFolderTarget(folder);
+                                                }}
+                                              >
+                                                <Trash2 className="size-3.5" />
+                                              </button>
+                                            </TooltipTrigger>
+                                            <TooltipContent>
+                                              {t(
+                                                "sessionManager.deleteFolder",
+                                                {
+                                                  defaultValue: "解散文件夹",
+                                                },
+                                              )}
+                                            </TooltipContent>
+                                          </Tooltip>
+                                        </div>
+                                      )}
+                                    </div>
+                                    {isExpanded && (
+                                      <div className="ml-3 border-l border-border/60 pl-2 space-y-1">
+                                        {folderSessions.length > 0 ? (
+                                          folderSessions.map((session) =>
+                                            renderSessionItem(session),
+                                          )
+                                        ) : (
+                                          <p className="px-2 py-1.5 text-[11px] text-muted-foreground">
+                                            {t("sessionManager.emptyFolderHint", {
+                                              defaultValue:
+                                                "空文件夹 · 悬停会话点击文件夹图标即可移入",
+                                            })}
+                                          </p>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              },
+                            )}
+
+                            {ungroupedPinnedSessions.map((session) =>
+                              renderSessionItem(session),
+                            )}
+
+                            {flatVirtualSessions.length > 0 && (
+                              <div className="pt-1 border-b border-border/60" />
+                            )}
+                          </div>
+                        )}
+                        <div
+                          className={virtualizeList ? "relative" : "space-y-1"}
+                          style={
+                            virtualizeList
+                              ? { height: listVirtualizer.getTotalSize() }
+                              : undefined
+                          }
+                        >
+                          {(virtualizeList
+                            ? listVirtualizer.getVirtualItems()
+                            : flatVirtualSessions.map((_, index) => ({
+                                index,
+                                key: getSessionKey(flatVirtualSessions[index]),
+                                start: 0,
+                              }))
+                          ).map((row) => {
+                            const { index } = row;
+                            const session = flatVirtualSessions[index];
+                            const sessionKey = getSessionKey(session);
+
+                            return (
+                              <div
+                                key={sessionKey}
+                                data-index={index}
+                                ref={
+                                  virtualizeList
+                                    ? listVirtualizer.measureElement
+                                    : undefined
+                                }
+                                style={
+                                  virtualizeList
+                                    ? {
+                                        position: "absolute",
+                                        top: 0,
+                                        left: 0,
+                                        width: "100%",
+                                        transform: `translateY(${row.start}px)`,
+                                      }
+                                    : undefined
+                                }
+                              >
+                                {renderSessionItem(session)}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2492,6 +2916,206 @@ export function SessionManagerPage({ appId }: { appId: string }) {
           </form>
         </DialogContent>
       </Dialog>
+      <Dialog
+        open={Boolean(folderDialog)}
+        onOpenChange={(open) => {
+          if (!open) setFolderDialog(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <form onSubmit={handleSubmitFolderDialog}>
+            <DialogHeader>
+              <DialogTitle>
+                {folderDialog?.mode === "rename"
+                  ? t("sessionManager.renameFolder", {
+                      defaultValue: "重命名文件夹",
+                    })
+                  : t("sessionManager.createFolder", {
+                      defaultValue: "新建文件夹",
+                    })}
+              </DialogTitle>
+              <DialogDescription>
+                {t("sessionManager.folderDialogHint", {
+                  defaultValue:
+                    "仅在本地对会话做二级项目组分类与折叠，不会改动原始会话文件。",
+                })}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2 py-4">
+              <Input
+                autoFocus
+                value={folderNameValue}
+                onChange={(event) => setFolderNameValue(event.target.value)}
+                placeholder={t("sessionManager.folderNamePlaceholder", {
+                  defaultValue: "例如：财务对账",
+                })}
+              />
+              {folderNameTooLong && (
+                <p role="alert" className="text-sm text-destructive">
+                  {t("sessionManager.folderNameTooLong", {
+                    defaultValue: "文件夹名称不能超过 {{count}} 个字符",
+                    count: SESSION_FOLDER_NAME_MAX_LENGTH,
+                  })}
+                </p>
+              )}
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFolderDialog(null)}
+              >
+                {t("common.cancel", { defaultValue: "取消" })}
+              </Button>
+              <Button
+                type="submit"
+                disabled={!folderNameValue.trim() || folderNameTooLong}
+              >
+                {t("common.save", { defaultValue: "保存" })}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(assignFolderKeys)}
+        onOpenChange={(open) => {
+          if (!open) setAssignFolderKeys(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {t("sessionManager.assignFolderTitle", {
+                defaultValue:
+                  (assignFolderKeys?.length ?? 0) > 1
+                    ? "将 {{count}} 个会话移入文件夹"
+                    : "选择项目组文件夹",
+                count: assignFolderKeys?.length ?? 0,
+              })}
+            </DialogTitle>
+            <DialogDescription>
+              {t("sessionManager.assignFolderDesc", {
+                defaultValue:
+                  "移入文件夹的会话会自动置顶收纳，可随时折叠、更换或移出。",
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            {folders.length > 0 && (
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                {folders.map((folder) => {
+                  const isCurrent = currentAssignedFolderId === folder.id;
+                  return (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      onClick={() => handleAssignToFolder(folder.id)}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                        isCurrent
+                          ? "border-primary/40 bg-primary/10 text-foreground"
+                          : "border-transparent hover:bg-muted",
+                      )}
+                    >
+                      <Folder className="size-4 shrink-0 text-amber-500" />
+                      <span className="flex-1 truncate">{folder.name}</span>
+                      {isCurrent && (
+                        <Check className="size-4 shrink-0 text-primary" />
+                      )}
+                    </button>
+                  );
+                })}
+                {anyAssignTargetInFolder && (
+                  <button
+                    type="button"
+                    onClick={() => handleAssignToFolder(null)}
+                    className="flex w-full items-center gap-2 rounded-md border border-dashed border-border px-3 py-2 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+                  >
+                    <X className="size-3.5 shrink-0" />
+                    <span>
+                      {t("sessionManager.removeFromFolder", {
+                        defaultValue: "移出文件夹（保留在已置顶）",
+                      })}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleCreateAndAssignFolder}
+              className="space-y-2 border-t border-border/60 pt-3"
+            >
+              <p className="text-xs text-muted-foreground">
+                {t("sessionManager.createAndMoveFolder", {
+                  defaultValue: "或新建文件夹并直接移入",
+                })}
+              </p>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={inlineNewFolderName}
+                  onChange={(event) =>
+                    setInlineNewFolderName(event.target.value)
+                  }
+                  placeholder={t("sessionManager.folderNamePlaceholder", {
+                    defaultValue: "例如：财务对账",
+                  })}
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={
+                    !inlineNewFolderName.trim() || inlineNewFolderTooLong
+                  }
+                  className="shrink-0"
+                >
+                  {t("sessionManager.createAndMove", {
+                    defaultValue: "新建并移入",
+                  })}
+                </Button>
+              </div>
+              {inlineNewFolderTooLong && (
+                <p role="alert" className="text-xs text-destructive">
+                  {t("sessionManager.folderNameTooLong", {
+                    defaultValue: "文件夹名称不能超过 {{count}} 个字符",
+                    count: SESSION_FOLDER_NAME_MAX_LENGTH,
+                  })}
+                </p>
+              )}
+            </form>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setAssignFolderKeys(null)}
+            >
+              {t("common.close", { defaultValue: "关闭" })}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        isOpen={Boolean(deleteFolderTarget)}
+        title={t("sessionManager.deleteFolderConfirmTitle", {
+          defaultValue: "解散文件夹",
+        })}
+        message={t("sessionManager.deleteFolderConfirmMessage", {
+          defaultValue:
+            "确定解散文件夹“{{name}}”吗？\n\n仅移除分组，里面的会话会保留在已置顶列表中，不会被删除。",
+          name: deleteFolderTarget?.name ?? "",
+        })}
+        confirmText={t("sessionManager.deleteFolder", {
+          defaultValue: "解散文件夹",
+        })}
+        cancelText={t("common.cancel", { defaultValue: "取消" })}
+        onConfirm={handleConfirmDeleteFolder}
+        onCancel={() => setDeleteFolderTarget(null)}
+      />
+
       <ConfirmDialog
         isOpen={Boolean(deleteTargets)}
         title={

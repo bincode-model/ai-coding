@@ -99,5 +99,55 @@ describe("useSessionOrganizer", () => {
     expect([...result.current.pinnedKeys]).toEqual([key]);
     expect([...result.current.archivedKeys]).toEqual([]);
     expect(result.current.names).toEqual({ [key]: "正常名称" });
+    expect(result.current.folders).toEqual([]);
+    expect(result.current.folderAssignments).toEqual({});
+  });
+
+  it("supports creating, renaming, collapsing, assigning, and deleting project folders without deleting sessions", () => {
+    const secondKey = "gemini:agy-2:/brain/agy-2/transcript.jsonl";
+    const first = renderHook(useSessionOrganizer);
+
+    let folderId = "";
+    act(() => {
+      const created = first.result.current.createFolder("  财务对账  ");
+      expect(created?.name).toBe("财务对账");
+      folderId = created!.id;
+    });
+
+    act(() => {
+      first.result.current.assignSessionsToFolder([key, secondKey], folderId);
+      first.result.current.toggleFolderCollapsed(folderId);
+    });
+
+    expect(first.result.current.pinnedKeys.has(key)).toBe(true);
+    expect(first.result.current.pinnedKeys.has(secondKey)).toBe(true);
+    expect(first.result.current.folderAssignments[key]).toBe(folderId);
+    expect(first.result.current.folderAssignments[secondKey]).toBe(folderId);
+    expect(first.result.current.collapsedFolderIds.has(folderId)).toBe(true);
+
+    first.unmount();
+    const second = renderHook(useSessionOrganizer);
+    expect(second.result.current.folders).toEqual([
+      { id: folderId, name: "财务对账" },
+    ]);
+    expect(second.result.current.collapsedFolderIds.has(folderId)).toBe(true);
+
+    act(() => {
+      expect(second.result.current.renameFolder(folderId, "财务项目组")).toBe(
+        true,
+      );
+    });
+    expect(second.result.current.folders[0].name).toBe("财务项目组");
+
+    // Unpinning a session removes its folder assignment
+    act(() => second.result.current.togglePin(secondKey));
+    expect(second.result.current.pinnedKeys.has(secondKey)).toBe(false);
+    expect(second.result.current.folderAssignments[secondKey]).toBeUndefined();
+
+    // Deleting a folder preserves pinned sessions
+    act(() => second.result.current.deleteFolder(folderId));
+    expect(second.result.current.folders).toEqual([]);
+    expect(second.result.current.folderAssignments).toEqual({});
+    expect(second.result.current.pinnedKeys.has(key)).toBe(true);
   });
 });

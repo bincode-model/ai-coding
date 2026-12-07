@@ -130,7 +130,11 @@ pub async fn launch_session_terminal(
     cwd: Option<String>,
     custom_config: Option<String>,
 ) -> Result<bool, String> {
-    let command = command.clone();
+    let command = session_manager::resume::resolve_agy_launch_command(
+        &crate::config::get_home_dir(),
+        &command,
+        cfg!(windows),
+    );
     let cwd = cwd.clone();
     let custom_config = custom_config.clone();
 

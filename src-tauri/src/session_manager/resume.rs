@@ -18,8 +18,9 @@ pub fn prepare(provider: &str, session_id: &str, source: &str) -> Result<Prepare
         return Err(format!("Unsupported resume provider: {provider}"));
     }
     if provider == "codex" {
-        return prepare_with_roots(
-            provider,
+        let home = crate::config::get_home_dir();
+        return prepare_codex_for_home(
+            &home,
             session_id,
             Path::new(source),
             &provider_roots(provider)?,
@@ -238,6 +239,99 @@ fn is_guarded_claude_launcher(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn agy_gg_wrapper(home: &Path, windows: bool) -> Option<std::path::PathBuf> {
+    if windows {
+        return None;
+    }
+    let wrapper = home.join(".agy-gg-client").join("bin").join("agy-gg");
+    wrapper_available(home, &wrapper, false).then_some(wrapper)
+}
+
+pub(crate) fn codex_gg_wrapper(home: &Path, windows: bool) -> Option<std::path::PathBuf> {
+    if windows {
+        return None;
+    }
+    let bin_dir = home.join(".codex-gg-client").join("bin");
+    for name in ["codex-gg", "codex"] {
+        let wrapper = bin_dir.join(name);
+        if wrapper_available(home, &wrapper, false) {
+            return Some(wrapper);
+        }
+    }
+    None
+}
+
+pub(crate) fn agy_resume_command_for_home(home: &Path, session_id: &str, windows: bool) -> String {
+    if let Some(wrapper) = agy_gg_wrapper(home, windows) {
+        return format!(
+            "{} --resume {}",
+            super::terminal::shell_escape(&wrapper.to_string_lossy()),
+            super::terminal::shell_escape(session_id)
+        );
+    }
+    format!("agy --resume {session_id}")
+}
+
+pub(crate) fn codex_resume_preview_for_home(
+    home: &Path,
+    session_id: &str,
+    windows: bool,
+) -> String {
+    if let Some(wrapper) = codex_gg_wrapper(home, windows) {
+        return format!(
+            "{} resume {}",
+            super::terminal::shell_escape(&wrapper.to_string_lossy()),
+            super::terminal::shell_escape(session_id)
+        );
+    }
+    format!("codex resume {session_id}")
+}
+
+fn unquote_single_shell_token(token: &str) -> &str {
+    token
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(token)
+}
+
+/// Re-resolve an AGY resume command at launch time so installing or removing
+/// `~/.agy-gg-client/bin/agy-gg` takes effect even without refreshing the list.
+/// Never modifies Claude, Codex, Gemini CLI, or any other command.
+pub(crate) fn resolve_agy_launch_command(home: &Path, command: &str, windows: bool) -> String {
+    if windows {
+        return command.to_string();
+    }
+    let trimmed = command.trim();
+    let Some((prefix, raw_id)) = trimmed.split_once(" --resume ") else {
+        return command.to_string();
+    };
+    let session_id = unquote_single_shell_token(raw_id.trim());
+    if uuid::Uuid::parse_str(session_id).is_err() {
+        return command.to_string();
+    }
+    let expected_wrapper = home.join(".agy-gg-client").join("bin").join("agy-gg");
+    let expected_wrapper_escaped = super::terminal::shell_escape(&expected_wrapper.to_string_lossy());
+    let expected_wrapper_raw = expected_wrapper.to_string_lossy();
+    let is_agy_entry = prefix == "agy"
+        || prefix == "agy-gg"
+        || prefix == expected_wrapper_escaped
+        || prefix == expected_wrapper_raw.as_ref();
+    if !is_agy_entry {
+        return command.to_string();
+    }
+    agy_resume_command_for_home(home, session_id, windows)
+}
+
+pub(crate) fn prepare_codex_for_home(
+    user_home: &Path,
+    session_id: &str,
+    source: &Path,
+    roots: &[std::path::PathBuf],
+) -> Result<PreparedResume, String> {
+    prepare_codex_with_roots(Some(user_home), session_id, source, roots)
+}
+
+#[cfg(test)]
 pub(crate) fn prepare_with_roots(
     provider: &str,
     session_id: &str,
@@ -247,6 +341,15 @@ pub(crate) fn prepare_with_roots(
     if provider != "codex" {
         return Err("Claude 恢复必须先确认旧历史或当前 GG 来源".into());
     }
+    prepare_codex_with_roots(None, session_id, source, roots)
+}
+
+fn prepare_codex_with_roots(
+    user_home: Option<&Path>,
+    session_id: &str,
+    source: &Path,
+    roots: &[std::path::PathBuf],
+) -> Result<PreparedResume, String> {
     uuid::Uuid::parse_str(session_id)
         .map_err(|_| "会话 ID 不是有效 UUID，已停止恢复；请刷新后重新选择".to_string())?;
     let source = canonicalize_existing_path(source, "会话原始文件")?;
@@ -270,8 +373,15 @@ pub(crate) fn prepare_with_roots(
         .parent()
         .ok_or_else(|| "无法确定原会话的 CLI 目录".to_string())?;
     validate_cwd(meta.project_dir.as_deref())?;
+    let codex_wrapper = user_home.and_then(|home| codex_gg_wrapper(home, cfg!(windows)));
     Ok(PreparedResume {
-        command: build_command(provider, cli_home, session_id, cfg!(windows)),
+        command: build_command_with_codex_wrapper(
+            "codex",
+            cli_home,
+            session_id,
+            cfg!(windows),
+            codex_wrapper.as_deref(),
+        ),
         cwd: meta.project_dir,
     })
 }
@@ -288,6 +398,16 @@ fn validate_cwd(cwd: Option<&str>) -> Result<(), String> {
 }
 
 fn build_command(provider: &str, home: &Path, session_id: &str, windows: bool) -> String {
+    build_command_with_codex_wrapper(provider, home, session_id, windows, None)
+}
+
+fn build_command_with_codex_wrapper(
+    provider: &str,
+    home: &Path,
+    session_id: &str,
+    windows: bool,
+    codex_wrapper: Option<&Path>,
+) -> String {
     let env_name = if provider == "codex" {
         "CODEX_HOME"
     } else {
@@ -301,9 +421,16 @@ fn build_command(provider: &str, home: &Path, session_id: &str, windows: bool) -
         }
     };
     let cli = if provider == "codex" {
-        "codex resume -c tui.terminal_resize_reflow_max_rows=0 --no-alt-screen --"
+        if let Some(wrapper) = codex_wrapper {
+            format!(
+                "{} resume -c tui.terminal_resize_reflow_max_rows=0 --no-alt-screen --",
+                quote(&wrapper.to_string_lossy())
+            )
+        } else {
+            "codex resume -c tui.terminal_resize_reflow_max_rows=0 --no-alt-screen --".to_string()
+        }
     } else {
-        "claude --resume"
+        "claude --resume".to_string()
     };
     let home = quote(&home.to_string_lossy());
     let id = quote(session_id);
@@ -402,6 +529,85 @@ mod tests {
         assert_eq!(
             command,
             "$env:CLAUDE_CONFIG_DIR='/tmp/it''s $(id)'; claude --resume 'chosen'"
+        );
+    }
+
+    #[cfg(unix)]
+    fn create_executable_wrapper(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_auto_detects_codex_gg_wrapper_and_falls_back_cleanly() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".codex/sessions");
+        let id = "01a08128-e54f-7352-98f2-3ac0816362ae";
+        let source = fixture(&root, id);
+
+        // 1. Not installed -> ordinary codex
+        let plain = prepare_codex_for_home(home, id, &source, std::slice::from_ref(&root)).unwrap();
+        assert!(plain.command.contains("' codex resume -c tui.terminal_resize_reflow_max_rows=0"));
+
+        // 2. Fallback bin/codex installed -> uses ~/.codex-gg-client/bin/codex
+        let codex_bin = home.join(".codex-gg-client/bin/codex");
+        create_executable_wrapper(&codex_bin);
+        let fallback_gg =
+            prepare_codex_for_home(home, id, &source, std::slice::from_ref(&root)).unwrap();
+        assert!(fallback_gg.command.contains(&codex_bin.to_string_lossy().to_string()));
+        assert!(fallback_gg.command.contains("CODEX_HOME="));
+
+        // 3. Explicit bin/codex-gg installed -> prefers ~/.codex-gg-client/bin/codex-gg
+        let codex_gg_bin = home.join(".codex-gg-client/bin/codex-gg");
+        create_executable_wrapper(&codex_gg_bin);
+        let preferred_gg =
+            prepare_codex_for_home(home, id, &source, std::slice::from_ref(&root)).unwrap();
+        assert!(preferred_gg
+            .command
+            .contains(&codex_gg_bin.to_string_lossy().to_string()));
+        assert!(preferred_gg.command.contains("CODEX_HOME="));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_auto_detects_agy_gg_and_live_resolves_without_touching_claude() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let id = "a8ece597-c323-420a-b24b-9a1aa30efda2";
+
+        // 1. Not installed -> ordinary agy
+        assert_eq!(
+            agy_resume_command_for_home(home, id, false),
+            format!("agy --resume {id}")
+        );
+
+        // 2. Installed -> ~/.agy-gg-client/bin/agy-gg
+        let agy_gg = home.join(".agy-gg-client/bin/agy-gg");
+        create_executable_wrapper(&agy_gg);
+        let resolved = agy_resume_command_for_home(home, id, false);
+        assert!(resolved.contains(&agy_gg.to_string_lossy().to_string()));
+        assert!(resolved.ends_with(&format!("--resume '{id}'")));
+
+        // 3. Live launch resolver upgrades plain agy command to agy-gg
+        assert_eq!(
+            resolve_agy_launch_command(home, &format!("agy --resume {id}"), false),
+            resolved
+        );
+
+        // 4. Never touches Claude or Gemini CLI commands
+        let claude_cmd = format!("'/Users/agnet/.claude-gg-dmit/bin/claude-gg' --resume '{id}'");
+        assert_eq!(
+            resolve_agy_launch_command(home, &claude_cmd, false),
+            claude_cmd
+        );
+        let gemini_cmd = format!("gemini --resume {id}");
+        assert_eq!(
+            resolve_agy_launch_command(home, &gemini_cmd, false),
+            gemini_cmd
         );
     }
 }

@@ -37,7 +37,8 @@ struct SessionIndexEntry {
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
     let roots = session_roots();
-    scan_sessions_in_roots(&roots)
+    let home = crate::config::get_home_dir();
+    scan_sessions_in_roots_for_home(&roots, Some(&home))
 }
 
 pub fn session_roots() -> Vec<PathBuf> {
@@ -48,14 +49,20 @@ pub fn session_roots() -> Vec<PathBuf> {
     ]
 }
 
+#[cfg(test)]
 fn scan_sessions_in_roots(roots: &[PathBuf]) -> Vec<SessionMeta> {
-    let thread_titles = load_thread_titles();
-    scan_sessions_in_roots_with_titles(roots, &thread_titles)
+    scan_sessions_in_roots_for_home(roots, None)
 }
 
-fn scan_sessions_in_roots_with_titles(
+fn scan_sessions_in_roots_for_home(roots: &[PathBuf], user_home: Option<&Path>) -> Vec<SessionMeta> {
+    let thread_titles = load_thread_titles();
+    scan_sessions_in_roots_with_titles_for_home(roots, &thread_titles, user_home)
+}
+
+fn scan_sessions_in_roots_with_titles_for_home(
     roots: &[PathBuf],
     thread_titles: &HashMap<String, String>,
+    user_home: Option<&Path>,
 ) -> Vec<SessionMeta> {
     let mut files = Vec::new();
     for root in roots {
@@ -64,7 +71,7 @@ fn scan_sessions_in_roots_with_titles(
 
     let mut sessions = Vec::new();
     for path in files {
-        if let Some(meta) = parse_session_with_titles(&path, thread_titles) {
+        if let Some(meta) = parse_session_with_titles_for_home(&path, thread_titles, user_home) {
             sessions.push(meta);
         }
     }
@@ -712,6 +719,14 @@ fn parse_session_with_titles(
     path: &Path,
     thread_titles: &HashMap<String, String>,
 ) -> Option<SessionMeta> {
+    parse_session_with_titles_for_home(path, thread_titles, None)
+}
+
+fn parse_session_with_titles_for_home(
+    path: &Path,
+    thread_titles: &HashMap<String, String>,
+    user_home: Option<&Path>,
+) -> Option<SessionMeta> {
     let (metadata, _) = scan_metadata(path).ok()?;
     if metadata.is_subagent {
         return None;
@@ -749,7 +764,14 @@ fn parse_session_with_titles(
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
-        resume_command: Some(format!("codex resume {session_id}")),
+        resume_command: Some(match user_home {
+            Some(home) => crate::session_manager::resume::codex_resume_preview_for_home(
+                home,
+                &session_id,
+                cfg!(windows),
+            ),
+            None => format!("codex resume {session_id}"),
+        }),
     })
 }
 

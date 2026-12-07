@@ -3,6 +3,7 @@ import {
   ArchiveRestore,
   ChevronRight,
   Clock,
+  FolderInput,
   Pin,
   PinOff,
   Pencil,
@@ -37,11 +38,13 @@ interface SessionItemProps {
   matchSnippet?: string;
   isPinned: boolean;
   isArchived: boolean;
+  folderName?: string;
   onSelect: (key: string) => void;
   onToggleChecked: (checked: boolean) => void;
   onTogglePin: () => void;
   onToggleArchive: () => void;
   onRename: () => void;
+  onAssignFolder?: () => void;
 }
 
 export function SessionItem({
@@ -54,11 +57,13 @@ export function SessionItem({
   matchSnippet,
   isPinned,
   isArchived,
+  folderName,
   onSelect,
   onToggleChecked,
   onTogglePin,
   onToggleArchive,
   onRename,
+  onAssignFolder,
 }: SessionItemProps) {
   const { t } = useTranslation();
   const title = formatSessionTitle(session);
@@ -175,6 +180,47 @@ export function SessionItem({
                 : t("sessionManager.pin", { defaultValue: "置顶" })}
             </TooltipContent>
           </Tooltip>
+          {onAssignFolder && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    "flex size-6 items-center justify-center rounded hover:bg-muted transition-colors",
+                    folderName
+                      ? "text-primary hover:text-primary"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  aria-label={
+                    folderName
+                      ? t("sessionManager.changeFolder", {
+                          defaultValue: "移入或移出文件夹（当前：{{name}}）",
+                          name: folderName,
+                        })
+                      : t("sessionManager.moveToFolder", {
+                          defaultValue: "移入文件夹",
+                        })
+                  }
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onAssignFolder();
+                  }}
+                >
+                  <FolderInput className="size-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {folderName
+                  ? t("sessionManager.changeFolder", {
+                      defaultValue: "移入或移出文件夹（当前：{{name}}）",
+                      name: folderName,
+                    })
+                  : t("sessionManager.moveToFolder", {
+                      defaultValue: "移入文件夹",
+                    })}
+              </TooltipContent>
+            </Tooltip>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
               <button
