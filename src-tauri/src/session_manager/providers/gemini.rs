@@ -32,16 +32,23 @@ struct AntigravitySummary {
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
     let gemini_dir = crate::gemini_config::get_gemini_dir();
-    scan_sessions_from_gemini_dir(&gemini_dir)
+    let home = crate::config::get_home_dir();
+    scan_sessions_from_gemini_dir_for_home(&gemini_dir, &home)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_sessions_from_gemini_dir(gemini_dir: &Path) -> Vec<SessionMeta> {
-    let mut sessions = scan_antigravity_sessions(gemini_dir);
+    let inferred_home = gemini_dir.parent().unwrap_or(gemini_dir);
+    scan_sessions_from_gemini_dir_for_home(gemini_dir, inferred_home)
+}
+
+fn scan_sessions_from_gemini_dir_for_home(gemini_dir: &Path, home: &Path) -> Vec<SessionMeta> {
+    let mut sessions = scan_antigravity_sessions(gemini_dir, home);
     sessions.extend(scan_gemini_cli_sessions(gemini_dir));
     sessions
 }
 
-fn scan_antigravity_sessions(gemini_dir: &Path) -> Vec<SessionMeta> {
+fn scan_antigravity_sessions(gemini_dir: &Path, home: &Path) -> Vec<SessionMeta> {
     let mut sessions = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -86,6 +93,7 @@ fn scan_antigravity_sessions(gemini_dir: &Path) -> Vec<SessionMeta> {
                 &session_id,
                 summaries.get(&session_id),
                 is_cli,
+                home,
             ) {
                 seen_ids.insert(session_id);
                 sessions.push(meta);
@@ -220,6 +228,7 @@ fn parse_antigravity_transcript(
     session_id: &str,
     summary: Option<&AntigravitySummary>,
     is_cli: bool,
+    home: &Path,
 ) -> Option<SessionMeta> {
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
@@ -305,7 +314,13 @@ fn parse_antigravity_transcript(
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
-        resume_command: is_cli.then(|| format!("agy --resume {session_id}")),
+        resume_command: is_cli.then(|| {
+            crate::session_manager::resume::agy_resume_command_for_home(
+                home,
+                session_id,
+                cfg!(windows),
+            )
+        }),
     })
 }
 
