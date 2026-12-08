@@ -150,4 +150,52 @@ describe("useSessionOrganizer", () => {
     expect(second.result.current.folderAssignments).toEqual({});
     expect(second.result.current.pinnedKeys.has(key)).toBe(true);
   });
+
+  it("isolates project folders strictly by providerId and infers legacy folder provider on load", () => {
+    const claudeKey = "claude:c-1:/claude/session.jsonl";
+    const codexKey = "codex:x-1:/codex/session.jsonl";
+    const agyKey = "gemini:g-1:/agy/session.jsonl";
+
+    const first = renderHook(useSessionOrganizer);
+    let claudeFolderId = "";
+    let agyFolderId = "";
+    act(() => {
+      claudeFolderId = first.result.current.createFolder("Claude 专属", "claude")!.id;
+      agyFolderId = first.result.current.createFolder("AGY 专属", "gemini")!.id;
+    });
+
+    // Cross-provider assignment must be rejected; same-provider assignment succeeds
+    act(() => {
+      first.result.current.assignSessionsToFolder([claudeKey, codexKey, agyKey], claudeFolderId);
+      first.result.current.assignSessionsToFolder([agyKey, claudeKey], agyFolderId);
+    });
+
+    expect(first.result.current.folderAssignments[claudeKey]).toBe(claudeFolderId);
+    expect(first.result.current.folderAssignments[codexKey]).toBeUndefined();
+    expect(first.result.current.folderAssignments[agyKey]).toBe(agyFolderId);
+
+    first.unmount();
+    const reloaded = renderHook(useSessionOrganizer);
+    expect(reloaded.result.current.folders).toEqual([
+      { id: claudeFolderId, name: "Claude 专属", providerId: "claude" },
+      { id: agyFolderId, name: "AGY 专属", providerId: "gemini" },
+    ]);
+    reloaded.unmount();
+
+    // Legacy untagged folder with single-provider sessions auto-infers providerId
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        pinned: [codexKey],
+        archived: [],
+        names: {},
+        folders: [{ id: "legacy-1", name: "旧 Codex 项目" }],
+        folderAssignments: { [codexKey]: "legacy-1" },
+      }),
+    );
+    const migrated = renderHook(useSessionOrganizer);
+    expect(migrated.result.current.folders).toEqual([
+      { id: "legacy-1", name: "旧 Codex 项目", providerId: "codex" },
+    ]);
+  });
 });

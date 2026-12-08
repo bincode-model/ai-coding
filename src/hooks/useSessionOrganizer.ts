@@ -5,6 +5,7 @@ const STORAGE_KEY = "ai-coding-session-organizer";
 export interface SessionFolder {
   id: string;
   name: string;
+  providerId?: string;
 }
 
 interface OrganizerState {
@@ -47,6 +48,13 @@ const sanitizeKeys = (value: unknown): string[] =>
     ? value.filter((item): item is string => typeof item === "string")
     : [];
 
+const extractKeyProvider = (key: string): string | undefined => {
+  const idx = key.indexOf(":");
+  if (idx <= 0) return undefined;
+  const provider = key.slice(0, idx).trim();
+  return provider || undefined;
+};
+
 const sanitizeFolders = (value: unknown): SessionFolder[] => {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
@@ -55,13 +63,18 @@ const sanitizeFolders = (value: unknown): SessionFolder[] => {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rawId = (item as { id?: unknown }).id;
     const rawName = (item as { name?: unknown }).name;
+    const rawProviderId = (item as { providerId?: unknown }).providerId;
     if (typeof rawId !== "string" || typeof rawName !== "string") continue;
     const id = rawId.trim();
     const name = rawName.trim();
     if (!id || seen.has(id)) continue;
     if (!name || name.length > SESSION_FOLDER_NAME_MAX_LENGTH) continue;
+    const providerId =
+      typeof rawProviderId === "string" && rawProviderId.trim()
+        ? rawProviderId.trim()
+        : undefined;
     seen.add(id);
-    result.push({ id, name });
+    result.push(providerId ? { id, name, providerId } : { id, name });
   }
   return result;
 };
@@ -94,8 +107,30 @@ const readState = (): OrganizerState => {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return emptyState();
     const parsed = JSON.parse(raw) as Partial<OrganizerState>;
-    const folders = sanitizeFolders(parsed.folders);
-    const validFolderIds = new Set(folders.map((folder) => folder.id));
+    const rawFolders = sanitizeFolders(parsed.folders);
+    const validFolderIds = new Set(rawFolders.map((folder) => folder.id));
+    const folderAssignments = sanitizeFolderAssignments(
+      parsed.folderAssignments,
+      validFolderIds,
+    );
+    // Infer providerId for legacy untagged folders when all assigned sessions belong to one provider
+    const providersByFolder = new Map<string, Set<string>>();
+    for (const [sessionKey, folderId] of Object.entries(folderAssignments)) {
+      const p = extractKeyProvider(sessionKey);
+      if (!p) continue;
+      const set = providersByFolder.get(folderId) ?? new Set<string>();
+      set.add(p);
+      providersByFolder.set(folderId, set);
+    }
+    const folders = rawFolders.map((folder) => {
+      if (folder.providerId) return folder;
+      const inferred = providersByFolder.get(folder.id);
+      if (inferred && inferred.size === 1) {
+        const [onlyProvider] = Array.from(inferred);
+        return { ...folder, providerId: onlyProvider };
+      }
+      return folder;
+    });
     const collapsedFolders = sanitizeKeys(parsed.collapsedFolders).filter(
       (id) => validFolderIds.has(id),
     );
@@ -104,10 +139,7 @@ const readState = (): OrganizerState => {
       archived: sanitizeKeys(parsed.archived),
       names: sanitizeNames(parsed.names),
       folders,
-      folderAssignments: sanitizeFolderAssignments(
-        parsed.folderAssignments,
-        validFolderIds,
-      ),
+      folderAssignments,
       collapsedFolders,
     };
   } catch {
@@ -214,10 +246,16 @@ export function useSessionOrganizer() {
   );
 
   const createFolder = useCallback(
-    (value: string): SessionFolder | null => {
+    (value: string, providerId?: string): SessionFolder | null => {
       const name = value.trim();
       if (!name || name.length > SESSION_FOLDER_NAME_MAX_LENGTH) return null;
-      const folder: SessionFolder = { id: createFolderId(), name };
+      const cleanProvider =
+        typeof providerId === "string" && providerId.trim()
+          ? providerId.trim()
+          : undefined;
+      const folder: SessionFolder = cleanProvider
+        ? { id: createFolderId(), name, providerId: cleanProvider }
+        : { id: createFolderId(), name };
       update((current) => ({
         ...current,
         folders: [...current.folders, folder],
@@ -278,26 +316,44 @@ export function useSessionOrganizer() {
     (keys: string[], folderId: string | null) => {
       if (keys.length === 0) return;
       update((current) => {
-        if (
-          folderId !== null &&
-          !current.folders.some((folder) => folder.id === folderId)
-        ) {
+        const targetFolder =
+          folderId === null
+            ? null
+            : current.folders.find((folder) => folder.id === folderId) ?? null;
+        if (folderId !== null && !targetFolder) {
           return current;
         }
         const folderAssignments = { ...current.folderAssignments };
         const pinnedSet = new Set(current.pinned);
         const nextPinned = [...current.pinned];
+        let changed = false;
         for (const key of keys) {
           if (folderId === null) {
-            delete folderAssignments[key];
+            if (key in folderAssignments) {
+              delete folderAssignments[key];
+              changed = true;
+            }
           } else {
-            folderAssignments[key] = folderId;
+            const keyProvider = extractKeyProvider(key);
+            if (
+              targetFolder?.providerId &&
+              keyProvider &&
+              keyProvider !== targetFolder.providerId
+            ) {
+              continue;
+            }
+            if (folderAssignments[key] !== folderId) {
+              folderAssignments[key] = folderId;
+              changed = true;
+            }
             if (!pinnedSet.has(key)) {
               pinnedSet.add(key);
               nextPinned.push(key);
+              changed = true;
             }
           }
         }
+        if (!changed) return current;
         return {
           ...current,
           pinned: nextPinned,

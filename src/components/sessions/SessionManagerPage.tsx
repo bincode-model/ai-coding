@@ -458,13 +458,26 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     [visibleSessions, listTab, pinnedKeys, recentDays],
   );
 
+  const activeFolderProvider =
+    providerFilter === "all" ? appId : providerFilter;
+
+  const scopedFolders = useMemo(() => {
+    if (providerFilter === "all") return folders;
+    return folders.filter((folder) => folder.providerId === providerFilter);
+  }, [folders, providerFilter]);
+
+  const scopedFolderById = useMemo(
+    () => new Map(scopedFolders.map((folder) => [folder.id, folder])),
+    [scopedFolders],
+  );
+
   const showPinnedSection = useMemo(
     () =>
       listTab === "sessions" &&
       recentDays === "all" &&
       (visiblePinnedCount > 0 ||
-        (folders.length > 0 && !deferredSearch.trim())),
-    [listTab, recentDays, visiblePinnedCount, folders.length, deferredSearch],
+        (scopedFolders.length > 0 && !deferredSearch.trim())),
+    [listTab, recentDays, visiblePinnedCount, scopedFolders.length, deferredSearch],
   );
 
   const pinnedVisibleSessions = useMemo(
@@ -487,17 +500,17 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   );
 
   const visibleFolderGroups = useMemo(() => {
-    if (!showPinnedSection || folders.length === 0) return [];
+    if (!showPinnedSection || scopedFolders.length === 0) return [];
     const byFolder = new Map<string, SessionMeta[]>();
     for (const session of pinnedVisibleSessions) {
       const folderId = folderAssignments[getSessionKey(session)];
-      if (!folderId || !folderById.has(folderId)) continue;
+      if (!folderId || !scopedFolderById.has(folderId)) continue;
       const list = byFolder.get(folderId) ?? [];
       list.push(session);
       byFolder.set(folderId, list);
     }
     const isSearching = Boolean(deferredSearch.trim());
-    return folders
+    return scopedFolders
       .map((folder) => ({
         folder,
         sessions: byFolder.get(folder.id) ?? [],
@@ -509,10 +522,10 @@ export function SessionManagerPage({ appId }: { appId: string }) {
       );
   }, [
     showPinnedSection,
-    folders,
+    scopedFolders,
     pinnedVisibleSessions,
     folderAssignments,
-    folderById,
+    scopedFolderById,
     deferredSearch,
     assignedFolderIdsGlobally,
   ]);
@@ -521,9 +534,9 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     if (!showPinnedSection) return [];
     return pinnedVisibleSessions.filter((session) => {
       const folderId = folderAssignments[getSessionKey(session)];
-      return !folderId || !folderById.has(folderId);
+      return !folderId || !scopedFolderById.has(folderId);
     });
-  }, [showPinnedSection, pinnedVisibleSessions, folderAssignments, folderById]);
+  }, [showPinnedSection, pinnedVisibleSessions, folderAssignments, scopedFolderById]);
 
   const archivedCount = useMemo(
     () =>
@@ -1075,13 +1088,36 @@ export function SessionManagerPage({ appId }: { appId: string }) {
       ),
     [assignFolderKeys, folderAssignments],
   );
+  const assignTargetProvider = useMemo(() => {
+    if (!assignFolderKeys || assignFolderKeys.length === 0) {
+      return activeFolderProvider;
+    }
+    const providers = new Set(
+      assignFolderKeys
+        .map((key) => {
+          const idx = key.indexOf(":");
+          return idx > 0 ? key.slice(0, idx) : "";
+        })
+        .filter(Boolean),
+    );
+    if (providers.size === 1) {
+      return Array.from(providers)[0];
+    }
+    return activeFolderProvider;
+  }, [assignFolderKeys, activeFolderProvider]);
+
+  const assignableFolders = useMemo(
+    () => folders.filter((folder) => folder.providerId === assignTargetProvider),
+    [folders, assignTargetProvider],
+  );
+
   const handleSubmitFolderDialog = (event: React.FormEvent) => {
     event.preventDefault();
     if (!folderDialog) return;
     const trimmed = folderNameValue.trim();
     if (!trimmed || folderNameTooLong) return;
     if (folderDialog.mode === "create") {
-      const created = createFolder(trimmed);
+      const created = createFolder(trimmed, activeFolderProvider);
       if (created) {
         toast.success(
           t("sessionManager.folderCreated", {
@@ -1136,7 +1172,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     if (!assignFolderKeys || assignFolderKeys.length === 0) return;
     const trimmed = inlineNewFolderName.trim();
     if (!trimmed || inlineNewFolderTooLong) return;
-    const created = createFolder(trimmed);
+    const created = createFolder(trimmed, assignTargetProvider);
     if (!created) return;
     const count = assignFolderKeys.length;
     assignSessionsToFolder(assignFolderKeys, created.id);
@@ -2983,9 +3019,9 @@ export function SessionManagerPage({ appId }: { appId: string }) {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">
-            {folders.length > 0 && (
+            {assignableFolders.length > 0 && (
               <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-                {folders.map((folder) => {
+                {assignableFolders.map((folder) => {
                   const isCurrent = currentAssignedFolderId === folder.id;
                   return (
                     <button
