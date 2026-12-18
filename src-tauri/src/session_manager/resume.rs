@@ -250,20 +250,18 @@ fn unquote_single_shell_token(token: &str) -> &str {
         .unwrap_or(token)
 }
 
-/// Re-resolve an AGY resume command at launch time so installing or removing
-/// `~/.agy-gg-client/bin/agy-gg` takes effect even without refreshing the list.
-/// Never modifies Claude, Codex, Gemini CLI, or any other command.
-pub(crate) fn resolve_agy_launch_command(home: &Path, command: &str, windows: bool) -> String {
+/// Extract the UUID if `command` is an AGY resume command (`agy`, `agy-gg`, or
+/// `~/.agy-gg-client/bin/agy-gg` with `--resume <uuid>`).
+/// Never matches Claude, Codex, Gemini CLI, or any other command.
+fn extract_agy_resume_session_id<'a>(home: &Path, command: &'a str, windows: bool) -> Option<&'a str> {
     if windows {
-        return command.to_string();
+        return None;
     }
     let trimmed = command.trim();
-    let Some((prefix, raw_id)) = trimmed.split_once(" --resume ") else {
-        return command.to_string();
-    };
+    let (prefix, raw_id) = trimmed.split_once(" --resume ")?;
     let session_id = unquote_single_shell_token(raw_id.trim());
     if uuid::Uuid::parse_str(session_id).is_err() {
-        return command.to_string();
+        return None;
     }
     let expected_wrapper = home.join(".agy-gg-client").join("bin").join("agy-gg");
     let expected_wrapper_escaped = super::terminal::shell_escape(&expected_wrapper.to_string_lossy());
@@ -272,11 +270,184 @@ pub(crate) fn resolve_agy_launch_command(home: &Path, command: &str, windows: bo
         || prefix == "agy-gg"
         || prefix == expected_wrapper_escaped
         || prefix == expected_wrapper_raw.as_ref();
-    if !is_agy_entry {
+    is_agy_entry.then_some(session_id)
+}
+
+pub(crate) fn is_agy_launch_command(home: &Path, command: &str, windows: bool) -> bool {
+    extract_agy_resume_session_id(home, command, windows).is_some()
+}
+
+/// Re-resolve an AGY resume command at launch time so installing or removing
+/// `~/.agy-gg-client/bin/agy-gg` takes effect even without refreshing the list.
+/// Never modifies Claude, Codex, Gemini CLI, or any other command.
+pub(crate) fn resolve_agy_launch_command(home: &Path, command: &str, windows: bool) -> String {
+    let Some(session_id) = extract_agy_resume_session_id(home, command, windows) else {
         return command.to_string();
-    }
+    };
     agy_resume_command_for_home(home, session_id, windows)
 }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct OrphanAgyProcesses {
+    /// Detached `launch.mjs` wrappers (`TTY == ??`). Sending SIGTERM shuts down
+    /// their child `antigravity` and private ephemeral `mihomo`.
+    pub(crate) launchers: Vec<u32>,
+    /// Detached `antigravity` / `.agy-gg-client` `mihomo` workers (`TTY == ??`)
+    /// whose parent is already PID 1 (or whose launcher is in `launchers` and may
+    /// need escalation if an older binary ignores SIGTERM).
+    pub(crate) standalone_orphans: Vec<u32>,
+    /// All detached AGY PIDs (launchers + their detached children + standalone orphans)
+    /// used strictly to verify any stubborn process still alive after SIGTERM.
+    pub(crate) all_detached: Vec<u32>,
+}
+
+/// Parse `ps -eo pid=,ppid=,tty=,command=` output and collect ONLY detached
+/// headless orphan AGY processes (`tty == "??"` or `"?"`).
+///
+/// Safety invariants:
+/// - NEVER selects any process attached to an active terminal (`ttys*` / `pts/*`).
+/// - NEVER selects Claude, Codex, Gemini CLI, system Clash/mihomo, or browsers.
+/// - Only targets binaries inside `<home>/.agy-gg-client/` or `<home>/.gemini/antigravity-cli/bin/antigravity`.
+pub(crate) fn collect_orphan_agy_pids_from_ps(
+    ps_output: &str,
+    home: &Path,
+    current_pid: u32,
+) -> OrphanAgyProcesses {
+    let agy_client_prefix = format!("{}/.agy-gg-client/", home.to_string_lossy().trim_end_matches('/'));
+    let agy_cli_bin = format!(
+        "{}/.gemini/antigravity-cli/bin/antigravity",
+        home.to_string_lossy().trim_end_matches('/')
+    );
+
+    let mut result = OrphanAgyProcesses::default();
+    for raw_line in ps_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(ppid_str) = parts.next() else {
+            continue;
+        };
+        let Some(tty) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(ppid) = ppid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == current_pid || pid <= 1 {
+            continue;
+        }
+        // Strictly require a detached/headless process with no controlling terminal.
+        if tty != "??" && tty != "?" {
+            continue;
+        }
+        // Recover the remainder of the command line cleanly.
+        let Some(cmd_start) = line.find(tty).map(|idx| idx + tty.len()) else {
+            continue;
+        };
+        let cmd = line[cmd_start..].trim();
+        let is_agy_client_proc = cmd.contains(&agy_client_prefix);
+        let is_agy_cli_proc = cmd.contains(&agy_cli_bin);
+        if !is_agy_client_proc && !is_agy_cli_proc {
+            continue;
+        }
+
+        let is_launcher = is_agy_client_proc && cmd.contains("launch.mjs");
+        let is_worker = (is_agy_client_proc
+            && (cmd.contains("/antigravity") || cmd.contains("/mihomo")))
+            || is_agy_cli_proc;
+
+        if is_launcher {
+            result.launchers.push(pid);
+            result.all_detached.push(pid);
+        } else if is_worker {
+            result.all_detached.push(pid);
+            if ppid == 1 {
+                result.standalone_orphans.push(pid);
+            }
+        }
+    }
+    result
+}
+
+/// Before launching an AGY resume terminal on macOS, reap detached orphan AGY
+/// processes (`TTY == ??`) whose stale in-memory OAuth refresh loop would
+/// otherwise overwrite `~/.gemini/antigravity-cli/antigravity-oauth-token` back
+/// to a previously exhausted account.
+///
+/// Best-effort only: never touches live terminals, other providers, or system
+/// network services, and never fails the launch if cleanup encounters an error.
+#[cfg(target_os = "macos")]
+pub(crate) fn cleanup_orphan_agy_processes(home: &Path) {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-eo", "pid=,ppid=,tty=,command="])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let ps_text = String::from_utf8_lossy(&output.stdout);
+    let orphans = collect_orphan_agy_pids_from_ps(&ps_text, home, std::process::id());
+    if orphans.launchers.is_empty() && orphans.standalone_orphans.is_empty() {
+        return;
+    }
+
+    let term_targets: Vec<String> = orphans
+        .launchers
+        .iter()
+        .chain(orphans.standalone_orphans.iter())
+        .map(|pid| pid.to_string())
+        .collect();
+    if !term_targets.is_empty() {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg("-TERM")
+            .args(&term_targets)
+            .status();
+    }
+
+    // Give launchers a brief window to cleanly shut down their child antigravity
+    // and private ephemeral mihomo processes.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    // Re-scan and escalate with SIGKILL ONLY for PIDs that were in our detached
+    // orphan set and are STILL detached AGY processes (handles older binaries
+    // that ignore SIGTERM).
+    let Ok(recheck_out) = std::process::Command::new("/bin/ps")
+        .args(["-eo", "pid=,ppid=,tty=,command="])
+        .output()
+    else {
+        return;
+    };
+    if !recheck_out.status.success() {
+        return;
+    }
+    let recheck_text = String::from_utf8_lossy(&recheck_out.stdout);
+    let still_detached = collect_orphan_agy_pids_from_ps(&recheck_text, home, std::process::id());
+    let stubborn: Vec<String> = still_detached
+        .all_detached
+        .into_iter()
+        .filter(|pid| orphans.all_detached.contains(pid))
+        .map(|pid| pid.to_string())
+        .collect();
+    if !stubborn.is_empty() {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg("-KILL")
+            .args(&stubborn)
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn cleanup_orphan_agy_processes(_home: &Path) {}
 
 pub(crate) fn prepare_codex_for_home(
     user_home: &Path,
@@ -565,5 +736,31 @@ mod tests {
             resolve_agy_launch_command(home, &gemini_cmd, false),
             gemini_cmd
         );
+        assert!(is_agy_launch_command(home, &resolved, false));
+        assert!(is_agy_launch_command(home, &format!("agy --resume {id}"), false));
+        assert!(!is_agy_launch_command(home, &claude_cmd, false));
+        assert!(!is_agy_launch_command(home, &gemini_cmd, false));
+    }
+
+    #[test]
+    fn orphan_agy_scanner_reaps_only_detached_agy_processes() {
+        let home = Path::new("/Users/agnet");
+        let ps_sample = "\
+11479     1 ??       /Users/agnet/.agy-gg-client/current/node /Users/agnet/.agy-gg-client/current/launch.mjs
+11480 11479 ??       /Users/agnet/.agy-gg-client/versions/install-OF3ViL/mihomo -d /tmp/codex-line-a
+11483 11479 ??       /Users/agnet/.agy-gg-client/versions/install-OF3ViL/antigravity --settings {}
+16840     1 ??       /Users/agnet/.agy-gg-client/versions/install-OF3ViL/mihomo -d /tmp/codex-line-b
+25674 25667 ttys000  /Users/agnet/.agy-gg-client/current/node /Users/agnet/.agy-gg-client/current/launch.mjs --resume 5f435625-0444-4359-a582-c6a5d1c96e5e
+25676 25674 ttys000  /Users/agnet/.agy-gg-client/versions/install-OF3ViL/mihomo -d /tmp/codex-line-live
+25680 25674 ttys000  /Users/agnet/.agy-gg-client/versions/install-OF3ViL/antigravity --settings {}
+40001     1 ??       /opt/homebrew/bin/mihomo -d /Users/agnet/.config/clash
+40002     1 ??       /Users/agnet/.claude-gg-dmit/current/node /Users/agnet/.claude-gg-dmit/current/launch.mjs
+40003     1 ??       /Users/agnet/.codex-gg-client/current/node /Users/agnet/.codex-gg-client/current/launch.mjs
+40004     1 ??       /Users/agnet/.gemini/antigravity-cli/bin/antigravity --resume 5f435625-0444-4359-a582-c6a5d1c96e5e
+";
+        let orphans = collect_orphan_agy_pids_from_ps(ps_sample, home, 99999);
+        assert_eq!(orphans.launchers, vec![11479]);
+        assert_eq!(orphans.standalone_orphans, vec![16840, 40004]);
+        assert_eq!(orphans.all_detached, vec![11479, 11480, 11483, 16840, 40004]);
     }
 }

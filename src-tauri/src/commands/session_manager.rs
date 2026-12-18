@@ -130,8 +130,10 @@ pub async fn launch_session_terminal(
     cwd: Option<String>,
     custom_config: Option<String>,
 ) -> Result<bool, String> {
+    let home = crate::config::get_home_dir();
+    let is_agy = session_manager::resume::is_agy_launch_command(&home, &command, cfg!(windows));
     let command = session_manager::resume::resolve_agy_launch_command(
-        &crate::config::get_home_dir(),
+        &home,
         &command,
         cfg!(windows),
     );
@@ -149,6 +151,9 @@ pub async fn launch_session_terminal(
     };
 
     tauri::async_runtime::spawn_blocking(move || {
+        if is_agy {
+            session_manager::resume::cleanup_orphan_agy_processes(&home);
+        }
         session_manager::terminal::launch_terminal(
             &target,
             &command,
