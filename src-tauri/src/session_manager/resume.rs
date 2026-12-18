@@ -262,7 +262,7 @@ fn gg_cli_wrapper_available(home: &Path, path: &Path) -> bool {
             return false;
         }
     }
-    wrapper_available(path)
+    wrapper_available(home, path, false)
 }
 
 pub(crate) fn agy_gg_wrapper(home: &Path, windows: bool) -> Option<std::path::PathBuf> {
