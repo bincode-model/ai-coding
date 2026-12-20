@@ -1850,4 +1850,114 @@ describe("SessionManagerPage", () => {
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
   });
+
+  it("accounts for expanded pinned section scrollMargin so scrolling past pins never leaves a blank gap", async () => {
+    const pinnedOffsetPx = 600;
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
+      function (this: HTMLElement) {
+        return this.getAttribute("aria-label") === "会话列表" ? 400 : 86;
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(320);
+    vi.spyOn(
+      HTMLElement.prototype,
+      "getBoundingClientRect",
+    ).mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("aria-label") === "会话列表") {
+        return {
+          top: 100,
+          bottom: 500,
+          left: 0,
+          right: 320,
+          width: 320,
+          height: 400,
+          x: 0,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.getAttribute("data-testid") === "virtual-session-list") {
+        const scroller = this.closest('[aria-label="会话列表"]') as HTMLElement | null;
+        const top = 100 + pinnedOffsetPx - (scroller?.scrollTop ?? 0);
+        return {
+          top,
+          bottom: top + 10000,
+          left: 0,
+          right: 320,
+          width: 320,
+          height: 10000,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        top: 0,
+        bottom: 86,
+        left: 0,
+        right: 320,
+        width: 320,
+        height: 86,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    const previousScrollTo = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollTo",
+    );
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    try {
+      const pinnedIds = Array.from({ length: 6 }, (_, i) => `claude:pinned-${i}`);
+      localStorage.setItem(
+        ORGANIZER_STORAGE_KEY,
+        JSON.stringify({ pinned: pinnedIds, archived: [], names: {} }),
+      );
+      setSessionFixtures(
+        [
+          ...Array.from({ length: 6 }, (_, i) => ({
+            providerId: "claude",
+            sessionId: `pinned-${i}`,
+            title: `Pinned Session ${i}`,
+            lastActiveAt: 1000 - i,
+          })),
+          ...Array.from({ length: 120 }, (_, i) => ({
+            providerId: "claude",
+            sessionId: `unpinned-${i}`,
+            title: `Unpinned Session ${i}`,
+            lastActiveAt: 500 - i,
+          })),
+        ],
+        {},
+      );
+
+      renderPage("claude");
+      const firstUnpinned = await screen.findByRole("button", {
+        name: /Unpinned Session 0\b/,
+      });
+      expect(firstUnpinned).toBeInTheDocument();
+
+      // Scroll down just past the 600px pinned section: Unpinned Session 0 is right at the top of viewport!
+      const scroller = screen.getByLabelText("会话列表");
+      fireEvent.scroll(scroller, { target: { scrollTop: 640 } });
+
+      await waitFor(() => {
+        const row0 = screen
+          .getByTestId("virtual-session-list")
+          .querySelector('[data-index="0"]') as HTMLElement | null;
+        expect(row0).not.toBeNull();
+        expect(row0?.style.transform).toBe("translateY(0px)");
+      });
+    } finally {
+      if (previousScrollTo) {
+        Object.defineProperty(HTMLElement.prototype, "scrollTo", previousScrollTo);
+      } else {
+        delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      }
+    }
+  });
 });

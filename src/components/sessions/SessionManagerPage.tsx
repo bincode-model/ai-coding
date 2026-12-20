@@ -2,6 +2,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -281,6 +282,9 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const detailRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const pinnedSectionRef = useRef<HTMLDivElement | null>(null);
+  const virtualListRef = useRef<HTMLDivElement | null>(null);
+  const [listScrollMargin, setListScrollMargin] = useState(0);
   const [renameTarget, setRenameTarget] = useState<SessionMeta | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [folderDialog, setFolderDialog] = useState<
@@ -704,8 +708,49 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   }, [selectedKey]);
 
   // 小列表无需虚拟化；大列表仅挂载视口附近的行，名称/摘要换行后动态测高。
+  // 置顶区（文件夹+置顶会话）与非置顶虚拟列表共用同一个滚动容器 listScrollRef，
+  // 必须把虚拟列表在滚动容器内的真实纵向偏移量传给 scrollMargin，并在 translateY 中扣除，
+  // 否则展开置顶项后向下滚动时，虚拟列表顶部会出现与置顶区等高的空白缺口。
   const virtualizeList =
     listViewMode === "flat" && flatVirtualSessions.length > 50;
+  const updateListScrollMargin = useCallback(() => {
+    const scrollEl = listScrollRef.current;
+    const listEl = virtualListRef.current;
+    if (!virtualizeList || !scrollEl || !listEl) {
+      setListScrollMargin((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const listRect = listEl.getBoundingClientRect();
+    const nextMargin = Math.max(
+      0,
+      Math.round(listRect.top - scrollRect.top + scrollEl.scrollTop),
+    );
+    setListScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
+  }, [virtualizeList]);
+
+  useLayoutEffect(() => {
+    updateListScrollMargin();
+    if (!virtualizeList || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      updateListScrollMargin();
+    });
+    if (pinnedSectionRef.current) observer.observe(pinnedSectionRef.current);
+    if (listScrollRef.current) observer.observe(listScrollRef.current);
+    return () => observer.disconnect();
+  }, [
+    updateListScrollMargin,
+    virtualizeList,
+    showPinnedSection,
+    visibleFolderGroups.length,
+    ungroupedPinnedSessions.length,
+    collapsedFolderIds,
+    providerFilter,
+    listTab,
+    deferredSearch,
+    listViewMode,
+  ]);
+
   const listVirtualizer = useVirtualizer({
     count: virtualizeList ? flatVirtualSessions.length : 0,
     getScrollElement: () => listScrollRef.current,
@@ -713,6 +758,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     estimateSize: () => 86,
     overscan: 6,
     gap: 4,
+    scrollMargin: listScrollMargin,
     enabled: virtualizeList,
   });
   useEffect(() => {
@@ -2271,7 +2317,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                     ) : (
                       <div>
                         {showPinnedSection && (
-                          <div className="mb-2 space-y-1">
+                          <div ref={pinnedSectionRef} className="mb-2 space-y-1">
                             <div className="flex items-center justify-between gap-2 px-2 pb-1">
                               <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
                                 <Pin className="size-3" />
@@ -2458,6 +2504,8 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                           </div>
                         )}
                         <div
+                          ref={virtualListRef}
+                          data-testid="virtual-session-list"
                           className={virtualizeList ? "relative" : "space-y-1"}
                           style={
                             virtualizeList
@@ -2493,7 +2541,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                                         top: 0,
                                         left: 0,
                                         width: "100%",
-                                        transform: `translateY(${row.start}px)`,
+                                        transform: `translateY(${row.start - listVirtualizer.options.scrollMargin}px)`,
                                       }
                                     : undefined
                                 }
